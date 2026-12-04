@@ -1,6 +1,6 @@
 use crate::{Document, Result, binary::Cursor, invalid};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Instance {
@@ -197,12 +197,38 @@ impl Fragments<'_> {
                 .copied()
                 .flatten()
                 .map(Some)
-                .ok_or_else(|| invalid("invalid fragment back-reference"));
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "unresolved fragment back-reference {key} at byte {}",
+                        self.r.pos - 8
+                    ))
+                });
         }
+        let offset = self.r.pos - 4;
         check!(
-            id >= 100 && (id as usize) < self.limit && self.refs.insert(id, None).is_none(),
-            "invalid or duplicate fragment object ID"
+            id >= 100,
+            format!("reserved fragment object ID {id} at byte {offset}")
         );
+        let definitions = self.refs.len();
+        match self.refs.entry(id) {
+            Entry::Occupied(_) => {
+                return Err(invalid(format!(
+                    "duplicate fragment object ID {id} at byte {offset}"
+                )));
+            }
+            Entry::Vacant(slot) => {
+                check!(
+                    definitions < self.limit,
+                    format!(
+                        "fragment definition limit {} reached at object ID {id} at byte {offset}",
+                        self.limit
+                    )
+                );
+                // Reserve the wire ID before reading children. Back-references
+                // can resolve only once the complete definition is available.
+                slot.insert(None);
+            }
+        }
         let kind = self.r.u32()?;
         let index = match kind {
             13 => {
@@ -423,6 +449,12 @@ impl Document {
             },
         };
         let count = reader.r.count(reader.limit)?;
+        check!(count <= reader.r.left() / 8, "truncated fragment list");
+        reader
+            .model
+            .instances
+            .try_reserve_exact(count)
+            .map_err(|e| invalid(format!("cannot allocate {count} fragment instances: {e}")))?;
         for _ in 0..count {
             let before = reader.model.instances.len();
             let reference = reader
