@@ -2,50 +2,119 @@ use nwdle::{Document, Result, export};
 use serde_json::json;
 use std::{
     env,
-    ffi::OsString,
+    ffi::OsStr,
     fs::OpenOptions,
     io::{self, BufWriter, Write},
     path::{Path, PathBuf},
 };
-const USAGE: &str = "nwdle inspect FILE\nnwdle tree FILE [--model INDEX]\nnwdle geometry FILE RECORD [--model INDEX]\nnwdle properties FILE PATH_ID [--model INDEX]\nnwdle view FILE CHUNK_INDEX\nnwdle chunk|resource FILE CHUNK_INDEX --out FILE\nnwdle assembly FILE --out NEW_DIRECTORY\nnwdle extract FILE --out NEW_DIRECTORY [--search DIRECTORY ...]";
+const USAGE: &str = "\
+Usage:
+  nwdle --extract FILE --output NEW_DIRECTORY [--search DIRECTORY]...
+  nwdle inspect FILE
+  nwdle tree FILE [--model INDEX]
+  nwdle geometry FILE RECORD [--model INDEX]
+  nwdle properties FILE PATH_ID [--model INDEX]
+  nwdle view FILE CHUNK_INDEX
+  nwdle chunk|resource FILE CHUNK_INDEX --output FILE
+  nwdle assembly FILE --output NEW_DIRECTORY
+
+Options:
+  -h, --help           Display usage and available arguments
+  -e, --extract        Extract contents (also: extract)
+  -V, --version        Display program version
+  -o, --output <PATH>  Output destination (also: --out)
+      --search <DIR>   Search for external assets during extraction (repeatable)
+      --model <INDEX>  Select a model by index (default: 0)";
 fn bad(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg)
 }
-fn number(v: Option<&OsString>) -> Result<usize> {
-    v.and_then(|v| v.to_str())
+fn number(v: &OsStr) -> Result<usize> {
+    v.to_str()
         .and_then(|v| v.parse().ok())
         .ok_or_else(|| bad("expected numeric index"))
 }
-fn model_arg(args: &[OsString]) -> Result<usize> {
-    match args {
-        [] => Ok(0),
-        [key, value] if key == "--model" => number(Some(value)),
-        _ => Err(bad(USAGE)),
-    }
-}
 fn run() -> Result<()> {
-    let args: Vec<_> = env::args_os().skip(1).collect();
-    let cmd = args.first().and_then(|v| v.to_str()).unwrap_or("--help");
-    if matches!(cmd, "--help" | "-h" | "help") {
+    let mut args = env::args_os().skip(1);
+    if args.len() == 0 {
         println!("{USAGE}");
         return Ok(());
     }
-    let input = Path::new(args.get(1).ok_or_else(|| bad(USAGE))?);
+    let mut positional = Vec::new();
+    let mut extract = false;
+    let mut output = None;
+    let mut search = Vec::new();
+    let mut model = None;
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("-h" | "--help") => {
+                println!("{USAGE}");
+                return Ok(());
+            }
+            Some("-e" | "--extract") => extract = true,
+            Some("-V" | "--version") => {
+                println!("nwdle {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            Some("-o" | "--output" | "--out") => {
+                if output.is_some() {
+                    return Err(bad("output destination specified more than once"));
+                }
+                output = Some(PathBuf::from(
+                    args.next().ok_or_else(|| bad("expected output path"))?,
+                ));
+            }
+            Some("--search") => {
+                search.push(PathBuf::from(
+                    args.next()
+                        .ok_or_else(|| bad("expected search directory"))?,
+                ));
+            }
+            Some("--model") => {
+                if model.is_some() {
+                    return Err(bad("model index specified more than once"));
+                }
+                model = Some(number(
+                    &args.next().ok_or_else(|| bad("expected model index"))?,
+                )?);
+            }
+            Some("--") => {
+                positional.extend(args);
+                break;
+            }
+            _ => positional.push(arg),
+        }
+    }
+    let (cmd, operands) = if extract {
+        ("extract", positional.as_slice())
+    } else {
+        let (command, operands) = positional.split_first().ok_or_else(|| bad(USAGE))?;
+        if command == "help" {
+            println!("{USAGE}");
+            return Ok(());
+        }
+        (command.to_str().ok_or_else(|| bad(USAGE))?, operands)
+    };
+    if (!search.is_empty() && cmd != "extract")
+        || (model.is_some() && !matches!(cmd, "tree" | "geometry" | "properties"))
+    {
+        return Err(bad(USAGE));
+    }
+    let (input, rest) = operands.split_first().ok_or_else(|| bad(USAGE))?;
+    let input = Path::new(input);
     let mut stdout = BufWriter::new(io::stdout().lock());
-    match cmd {
-        "inspect" if args.len() == 2 => {
+    match (cmd, rest, output.as_deref()) {
+        ("inspect", [], None) => {
             let d = Document::open(input)?;
             serde_json::to_writer_pretty(
                 &mut stdout,
                 &json!({"version":d.version(),"header":d.header(),"models":d.model_names(),"chunks":d.chunks()}),
             )?
         }
-        "tree" => {
-            let index = model_arg(&args[2..])?;
+        ("tree", [], None) => {
             let d = Document::open(input)?;
             let models = d.model_names();
             let name = models
-                .get(index)
+                .get(model.unwrap_or(0))
                 .ok_or_else(|| bad("model index outside file"))?;
             let meta = d.read_metadata(name)?;
             for warning in &meta.warnings {
@@ -59,13 +128,13 @@ fn run() -> Result<()> {
                 stdout.write_all(b"\n")?
             }
         }
-        "geometry" | "properties" if args.len() >= 3 => {
+        ("geometry" | "properties", [id], None) => {
             let d = Document::open(input)?;
             let models = d.model_names();
             let scope = models
-                .get(model_arg(&args[3..])?)
+                .get(model.unwrap_or(0))
                 .ok_or_else(|| bad("model index outside file"))?;
-            let id = number(args.get(2))?;
+            let id = number(id)?;
             if cmd == "geometry" {
                 let g = d.read_geometry(scope, id)?;
                 serde_json::to_writer(
@@ -113,46 +182,31 @@ fn run() -> Result<()> {
             }
             stdout.write_all(b"\n")?;
         }
-        "view" if args.len() == 3 => {
+        ("view", [index], None) => {
             let doc = Document::open(input)?;
-            serde_json::to_writer(&mut stdout, &doc.read_viewpoint(number(args.get(2))?)?)?;
+            serde_json::to_writer(&mut stdout, &doc.read_viewpoint(number(index)?)?)?;
             stdout.write_all(b"\n")?;
         }
-        "chunk" | "resource" if args.len() == 5 && args[3] == "--out" => {
+        ("chunk" | "resource", [index], Some(dest)) => {
             let d = Document::open(input)?;
-            let id = number(args.get(2))?;
+            let id = number(index)?;
             let data = if cmd == "resource" {
                 d.read_resource(id)?
             } else {
                 d.read_chunk(id)?
             };
-            let mut f = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&args[4])?;
+            let mut f = OpenOptions::new().write(true).create_new(true).open(dest)?;
             f.write_all(&data)?
         }
-        "assembly" if args.len() == 4 && args[2] == "--out" => {
-            nwdle::assembly::export(input, Path::new(&args[3]))?;
+        ("assembly", [], Some(dest)) => {
+            nwdle::assembly::export(input, dest)?;
         }
-        "extract" => {
-            let mut dest = None;
-            let mut search = Vec::new();
-            let mut iter = args[2..].iter();
-            while let Some(key) = iter.next() {
-                let v = PathBuf::from(iter.next().ok_or_else(|| bad(USAGE))?);
-                match key.to_str() {
-                    Some("--out") if dest.is_none() => dest = Some(v),
-                    Some("--search") => search.push(v),
-                    _ => return Err(bad(USAGE)),
-                }
-            }
-            let report = export::extract(
-                input,
-                &dest.ok_or_else(|| bad("extract requires --out NEW_DIRECTORY"))?,
-                &search,
-            )?;
+        ("extract", [], Some(dest)) => {
+            let report = export::extract(input, dest, &search)?;
             serde_json::to_writer_pretty(&mut stdout, &report)?
+        }
+        ("extract" | "assembly" | "chunk" | "resource", _, None) => {
+            return Err(bad("missing output destination (-o, --output <PATH>)"));
         }
         _ => return Err(bad(USAGE)),
     }

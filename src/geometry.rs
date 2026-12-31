@@ -626,45 +626,56 @@ impl Document {
         let blocks = (0..nb).map(|_| r.u32()).collect::<Result<Vec<_>>>()?;
         let records = (0..nr).map(|_| r.u32()).collect::<Result<Vec<_>>>()?;
         r.exact()?;
-        let total = records.iter().map(|&n| n as u64).sum::<u64>();
         check!(
-            total <= self.limits.decoded_bytes as u64
-                && blocks.iter().map(|&b| b as u64).sum::<u64>()
-                    == c.size - c.index_bytes as u64 - c.prefix_bytes as u64,
+            blocks.iter().map(|&b| u64::from(b)).sum::<u64>()
+                == c.size - c.index_bytes as u64 - c.prefix_bytes as u64,
             "invalid geometry index extents"
         );
+        // Only one block and a partial record are resident. A paged store can
+        // exceed both the per-allocation limit and the 32-bit address space.
+        let limit = self.limits.decoded_bytes;
+        check!(
+            records.iter().all(|&n| n as usize <= limit),
+            "geometry record byte limit"
+        );
+        let mut remaining = records.iter().map(|&n| u64::from(n)).sum::<u64>();
         let mut offset = c.offset + c.prefix_bytes as u64;
         let mut pending = Vec::new();
         let mut id = 0;
-        let mut remaining = total as usize;
         for size in blocks {
-            let data = inflate_exact(&self.range(offset, size as usize)?, remaining)?;
+            check!(size as usize <= limit, "geometry block byte limit");
+            let data = inflate_exact(
+                &self.range(offset, size as usize)?,
+                remaining.min(limit as u64) as usize,
+            )?;
             offset += size as u64;
-            remaining -= data.len();
-            pending.extend(data);
-            let mut used = 0;
+            remaining -= data.len() as u64;
+            let mut bytes = data.as_slice();
             while let Some(&n) = records.get(id) {
-                let n = n as usize;
-                if n > pending.len() - used {
+                let needed = n as usize - pending.len();
+                if bytes.len() < needed {
+                    pending.extend_from_slice(bytes);
                     break;
                 }
+                let (tail, rest) = bytes.split_at(needed);
+                let record = if pending.is_empty() {
+                    tail
+                } else {
+                    pending.extend_from_slice(tail);
+                    &pending
+                };
                 if selected.is_none_or(|i| i == id) {
-                    let g = Geometry::decode(
-                        &pending[used..used + n],
-                        self.version(),
-                        settings,
-                        self.limits.objects,
-                    )
-                    .map_err(|e| invalid(format!("geometry record {id}: {e}")))?;
-                    visit(id, g, &pending[used..used + n])?;
+                    let g = Geometry::decode(record, self.version(), settings, self.limits.objects)
+                        .map_err(|e| invalid(format!("geometry record {id}: {e}")))?;
+                    visit(id, g, record)?;
                     if selected.is_some() {
                         return Ok(nr);
                     }
                 }
-                used += n;
+                pending.clear();
+                bytes = rest;
                 id += 1;
             }
-            pending.drain(..used);
         }
         check!(
             remaining == 0 && pending.is_empty() && id == nr,

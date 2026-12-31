@@ -178,10 +178,29 @@ impl<'a> Parser<'a> {
                 .map(Some)
                 .ok_or_else(|| invalid("missing metadata back-reference"));
         }
-        let ix = self.graph.objects.len() as u32;
+        let offset = self.r.pos - 4;
         check!(
-            id >= 100 && (id as usize) < self.limit && self.wire.insert(id, ix).is_none(),
-            "invalid metadata object ID"
+            id >= 100,
+            format!(
+                "reserved metadata object ID {id} in graph {} at byte {offset}",
+                self.id
+            )
+        );
+        let ix = self.graph.objects.len();
+        check!(
+            ix < self.limit,
+            format!(
+                "metadata object count limit in graph {} at byte {offset}",
+                self.id
+            )
+        );
+        let ix = ix as u32;
+        check!(
+            self.wire.insert(id, ix).is_none(),
+            format!(
+                "duplicate metadata object ID {id} in graph {} at byte {offset}",
+                self.id
+            )
         );
         let kind = self.r.u32()?;
         self.graph.objects.push(Object {
@@ -451,10 +470,7 @@ impl Document {
         check!(n <= p.r.left() / 4, "truncated property page table");
         let counts = (0..n).map(|_| p.count()).collect::<Result<Vec<_>>>()?;
         let root_wire = p.r.u32()?;
-        check!(
-            root_wire >= 100 && (root_wire as usize) < limit,
-            "invalid hierarchy root"
-        );
+        check!(root_wire >= 100, "invalid hierarchy root");
         p.wire.insert(root_wire, 0);
         p.graph.objects.push(Object {
             kind: 32,

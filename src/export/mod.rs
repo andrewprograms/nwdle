@@ -1,4 +1,4 @@
-//! Export one GLB per model with native field and resource sidecars.
+//! Export placed models as GLBs with native field and resource sidecars.
 mod glb;
 use crate::{Asset, Document, Result, invalid};
 use serde::Serialize;
@@ -284,31 +284,49 @@ fn extract_to(doc: &Document, input: &Path, dir: &Path, search: &[PathBuf]) -> R
     };
     let mut names = Vec::new();
     for (id, name) in doc.model_names().into_iter().enumerate() {
-        let m = doc.read_model(name)?;
-        let meta = doc.read_metadata(name)?;
+        let mut meta = doc.read_metadata(name)?;
         let prefix = format!("model-{id}");
         let mut stats = ModelStats {
-            geometries: m.geometry_count,
-            instances: m.instances.len(),
             paths: meta.paths.len(),
             property_attributes: meta.property_attribute_count,
             ..Default::default()
         };
+        json_file(dir.join(format!("{prefix}.metadata.json")), &meta)?;
+        let mut graph_assets = Vec::new();
+        for (graph, g) in meta.graphs.iter_mut().enumerate() {
+            for (i, o) in g.objects.iter_mut().enumerate() {
+                if let Some(a) = o.asset.take() {
+                    graph_assets.push((graph, i, a));
+                }
+            }
+        }
+        let hierarchy = glb::Hierarchy::from_metadata(meta)?;
+        let m = doc.read_model(name)?;
+        stats.geometries = m.geometry_count;
+        stats.instances = m.instances.len();
         let mut color_maps = Vec::with_capacity(m.assets.len());
         for (i, a) in m.assets.iter().enumerate() {
             color_maps.push(res.asset(&format!("{prefix}-asset-{i}"), a)?)
         }
-        glb::write(dir, &prefix, doc, &m, &meta, &mut stats, &color_maps)?;
-        json_file(dir.join(format!("{prefix}.model.json")), &m)?;
-        json_file(dir.join(format!("{prefix}.metadata.json")), &meta)?;
-        for (graph, g) in meta.graphs.iter().enumerate() {
-            for (i, o) in g.objects.iter().enumerate() {
-                if let Some(a) = &o.asset {
-                    res.asset(&format!("{prefix}-graph-{graph}-object-{i}"), a)?;
-                }
-            }
+        for (graph, i, a) in graph_assets {
+            res.asset(&format!("{prefix}-graph-{graph}-object-{i}"), &a)?;
         }
-        names.push(json!({"name":name,"glb":format!("{prefix}.glb"),"model":format!("{prefix}.model.json"),"metadata":format!("{prefix}.metadata.json"),"special":format!("{prefix}.special.jsonl")}));
+        json_file(dir.join(format!("{prefix}.model.json")), &m)?;
+        let files = glb::Scene {
+            dir,
+            prefix: &prefix,
+            model: &m,
+            hierarchy: &hierarchy,
+            color_maps: &color_maps,
+        }
+        .write(doc, &mut stats)?;
+        let mut entry = json!({"name":name,"model":format!("{prefix}.model.json"),"metadata":format!("{prefix}.metadata.json"),"special":format!("{prefix}.special.jsonl")});
+        if let [one] = files.as_slice() {
+            entry["glb"] = json!(one);
+        } else {
+            entry["glbs"] = json!(files);
+        }
+        names.push(entry);
         report.models.push(stats);
     }
     check!(!names.is_empty(), "no embedded NWD geometry store");
@@ -320,7 +338,10 @@ fn extract_to(doc: &Document, input: &Path, dir: &Path, search: &[PathBuf]) -> R
     )?;
     Ok(report)
 }
-/// Extract to a new directory. A failure removes only this invocation's staging directory.
+/// Extract to a new directory. Each manifest model has a `glb` filename or
+/// an ordered `glbs` array for multipart exports. Each part uses the same
+/// coordinate system and includes the hierarchy branches of its placements.
+/// A failure removes only this invocation's staging directory.
 pub fn extract(input: &Path, destination: &Path, search: &[PathBuf]) -> Result<Report> {
     check!(!destination.exists(), "output directory already exists");
     let doc = Document::open(input)?;

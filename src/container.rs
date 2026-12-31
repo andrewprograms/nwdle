@@ -13,14 +13,16 @@ use std::{
 
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
+    /// Maximum decoded bytes in a chunk, indexed block, or individual record.
     pub decoded_bytes: usize,
+    /// Maximum entries in a collection, including definitions in an object graph.
     pub objects: usize,
 }
 impl Default for Limits {
     fn default() -> Self {
         Self {
             decoded_bytes: 2 << 30,
-            objects: 20_000_000,
+            objects: 32 * 1024 * 1024,
         }
     }
 }
@@ -224,11 +226,10 @@ impl Document {
             usize::try_from(c.size - u64::from(skip)).map_err(|_| invalid("chunk too large"))?;
         check!(size <= self.limits.decoded_bytes, "chunk byte limit");
         let data = self.range(c.offset + u64::from(skip), size)?;
-        if c.flags != 1 {
+        if c.flags != 1 || data.is_empty() {
             return Ok(data);
         }
-        let mut out = Vec::new();
-        let mut pos = 0;
+        let (mut out, mut pos) = inflate(&data, self.limits.decoded_bytes)?;
         while pos < data.len() {
             let (b, n) = inflate(&data[pos..], self.limits.decoded_bytes - out.len())?;
             out.extend(b);

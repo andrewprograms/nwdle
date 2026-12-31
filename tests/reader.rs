@@ -1,5 +1,5 @@
 use flate2::{Compression as Deflate, write::ZlibEncoder};
-use nwdle::{Compression, Document, Geometry, Result, export};
+use nwdle::{Compression, Document, Geometry, Limits, Result, export};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -39,6 +39,12 @@ fn zip(data: &[u8]) -> Vec<u8> {
     z.write_all(data).unwrap();
     z.finish().unwrap()
 }
+const VERTEX_COLORS: [[u8; 4]; 4] = [
+    [0, 1, 127, 255],
+    [255, 128, 2, 0],
+    [31, 63, 191, 128],
+    [254, 192, 64, 17],
+];
 fn mesh() -> Vec<u8> {
     let mut w = Wire::default();
     for v in [100, 94, 101, 60, 4] {
@@ -62,9 +68,13 @@ fn mesh() -> Vec<u8> {
             w.0.extend(value.to_le_bytes())
         }
     }
-    for v in [0, 1] {
+    for v in [104, 58, 0, 4] {
         w.u32(v)
     }
+    for rgba in VERTEX_COLORS {
+        w.0.extend(rgba);
+    }
+    w.u32(1);
     w.0.extend(4u16.to_le_bytes());
     w.u32(0);
     w.0
@@ -126,9 +136,9 @@ const PNG: &[u8] = &[
     0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 240, 31, 0,
     5, 0, 1, 255, 137, 153, 61, 29, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
 ];
-fn fragments() -> Vec<u8> {
+fn fragments_for_geometry(root: u32, geometry: u32) -> Vec<u8> {
     let mut w = Wire::default();
-    for v in [2, 100, 13] {
+    for v in [2, root, 13] {
         w.u32(v)
     }
     w.f64(0.001);
@@ -151,7 +161,16 @@ fn fragments() -> Vec<u8> {
     w.string(".png");
     w.u64(PNG.len() as u64);
     w.0.extend(PNG);
-    w.u32(104);
+    geometry_ref(&mut w, 104, geometry);
+    w.u32(1);
+    w.u32(root);
+    w.0
+}
+fn fragments(root: u32) -> Vec<u8> {
+    fragments_for_geometry(root, 1)
+}
+fn geometry_ref(w: &mut Wire, id: u32, geometry: u32) {
+    w.u32(id);
     w.u32(93);
     for v in [0., 0., 0., 1., 1., 0.] {
         w.f32(v)
@@ -161,25 +180,30 @@ fn fragments() -> Vec<u8> {
     }
     w.f32(0.);
     w.u32(17);
-    w.u32(1);
-    w.u32(1);
-    w.u32(100);
-    w.0
+    w.u32(geometry);
 }
-fn container() -> Vec<u8> {
+fn container(fragment_data: &[u8], records: usize) -> Vec<u8> {
     let mut header = b"#LcUStream-V1.1 binary lichunk-008".to_vec();
     header.resize(52, b' ');
     let g = mesh();
     let a = zip(&g[..17]);
     let b = zip(&g[17..]);
     let mut index = Wire::default();
-    for v in [1, 2, a.len() as u32, b.len() as u32, g.len() as u32] {
-        index.u32(v)
+    index.u32(records as u32);
+    index.u32((2 * records) as u32);
+    for _ in 0..records {
+        index.u32(a.len() as u32);
+        index.u32(b.len() as u32);
+    }
+    for _ in 0..records {
+        index.u32(g.len() as u32);
     }
     let index = zip(&index.0);
     let mut payload = vec![0; 4];
-    payload.extend(a);
-    payload.extend(b);
+    for _ in 0..records {
+        payload.extend_from_slice(&a);
+        payload.extend_from_slice(&b);
+    }
     payload.extend(&index);
     let mut res = Wire::default();
     res.u64(PNG.len() as u64);
@@ -189,7 +213,7 @@ fn container() -> Vec<u8> {
     xref.string(&json!({"Type":"XRefTable","Version":1,"Table":[{"OriginalPath":"old","RemappedPath":"first"},{"OriginalPath":"old","RemappedPath":"second"}]}).to_string());
     let chunks = [
         ("LcOpNwdGeometry", 1, 4, index.len() as u32, payload),
-        ("LcOpNwdFragments", 1, 0, 0, zip(&fragments())),
+        ("LcOpNwdFragments", 1, 0, 0, zip(fragment_data)),
         ("LcOpNwdPartition", 1, 0, 0, zip(&partition())),
         ("LcOpNwdLogicalHierarchy", 1, 0, 0, zip(&tree())),
         ("nwd:paint", 1, 0, 0, zip(&res.0)),
@@ -238,6 +262,165 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+#[test]
+fn fragment_definitions_are_limited_by_count_and_references_keep_their_wire_ids() -> Result<()> {
+    let scratch = Scratch::new();
+    let path = scratch.0.join("ids.nwd");
+    let read = |bytes: &[u8]| -> Result<_> {
+        fs::write(&path, container(bytes, 1))?;
+        Document::with_limits(
+            &path,
+            Limits {
+                objects: 6,
+                ..Limits::default()
+            },
+        )?
+        .read_model("")
+    };
+    let mut w = Wire(fragments(u32::MAX));
+    let model = read(&w.0)?;
+    let meta = Document::with_limits(
+        &path,
+        Limits {
+            objects: 6,
+            ..Limits::default()
+        },
+    )?
+    .read_metadata("")?;
+    assert_eq!(meta.path_name(1), Some("Panel"));
+    assert_eq!(model.instances.len(), 2);
+    assert_eq!(model.instances[1].pose_id, Some(101));
+    assert_eq!(
+        model.instances[1].geometry_reference,
+        model.instances[0].geometry_reference
+    );
+    for (count, id) in [(3u32, 400), (4, 900)] {
+        w.0[..4].copy_from_slice(&count.to_le_bytes());
+        w.u32(id);
+        w.u32(13);
+        w.f64(0.001);
+        for v in [2, 0, 0, 1, 1, 101, 1, 102, 1, 104] {
+            w.u32(v)
+        }
+        if count == 3 {
+            assert_eq!(read(&w.0)?.instances.len(), 3);
+        }
+    }
+    assert!(
+        read(&w.0)
+            .unwrap_err()
+            .to_string()
+            .contains("fragment definition limit 6 reached at object ID 900")
+    );
+    assert!(
+        read(&fragments(101))
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate fragment object ID 101 at byte 40")
+    );
+    assert!(
+        read(&fragments(2))
+            .unwrap_err()
+            .to_string()
+            .contains("reserved fragment object ID 2 at byte 4")
+    );
+    let mut missing = Wire(fragments(100));
+    missing.0.truncate(missing.0.len() - 4);
+    missing.u32(800);
+    assert!(
+        read(&missing.0)
+            .unwrap_err()
+            .to_string()
+            .contains("unresolved fragment back-reference 800")
+    );
+    Ok(())
+}
+
+#[test]
+fn paged_store_can_exceed_the_byte_limit_but_each_record_must_fit() -> Result<()> {
+    let scratch = Scratch::new();
+    let path = scratch.0.join("paged.nwd");
+    fs::write(&path, container(&fragments(100), 3))?;
+    let open = |decoded_bytes| {
+        Document::with_limits(
+            &path,
+            Limits {
+                decoded_bytes,
+                ..Limits::default()
+            },
+        )
+    };
+    let mut visited = Vec::new();
+    open(mesh().len())?.visit_geometry("", |id, g| {
+        visited.push((id, g.triangles().len()));
+        Ok(())
+    })?;
+    assert_eq!(visited, [(0, 6), (1, 6), (2, 6)]);
+    assert!(
+        open(mesh().len() - 1)?
+            .read_geometry("", 1)
+            .unwrap_err()
+            .to_string()
+            .contains("geometry record byte limit")
+    );
+    Ok(())
+}
+
+#[test]
+fn multipart_export_preserves_shared_mesh_placements_and_materials() -> Result<()> {
+    let scratch = Scratch::new();
+    let path = scratch.0.join("placements.nwd");
+    let count = 100_003u32;
+    // Geometry 2 occurs first in the fragment stream. Geometry 1 spans parts.
+    let mut w = Wire(fragments_for_geometry(100, 2));
+    w.0[..4].copy_from_slice(&count.to_le_bytes());
+    w.u32(105);
+    w.u32(13);
+    w.f64(0.001);
+    for v in [2, 0, 0, 1, 1, 101, 1, 102] {
+        w.u32(v);
+    }
+    geometry_ref(&mut w, 106, 1);
+    for _ in 3..count {
+        w.u32(1);
+        w.u32(105);
+    }
+    fs::write(&path, container(&w.0, 2))?;
+    let out = scratch.0.join("out");
+    let report = export::extract(&path, &out, &[])?;
+    let stats = &report.models[0];
+    assert_eq!(stats.unique_triangles, 4);
+    assert_eq!(stats.placed_triangles, u64::from(count) * 2);
+    let manifest: Value = serde_json::from_slice(&fs::read(out.join("manifest.json"))?)?;
+    let parts = manifest["models"][0]["glbs"].as_array().unwrap();
+    assert_eq!(parts.len(), 2);
+    assert!(out.join(parts[0].as_str().unwrap()).is_file());
+    let glb = fs::read(out.join(parts[1].as_str().unwrap()))?;
+    assert_eq!(
+        u32::from_le_bytes(glb[8..12].try_into().unwrap()) as usize,
+        glb.len()
+    );
+    let len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+    let scene: Value = serde_json::from_slice(&glb[20..20 + len])?;
+    assert_eq!(scene["nodes"][1]["name"], "Panel");
+    assert_eq!(scene["nodes"][1]["children"], json!([2, 3, 4]));
+    assert_eq!(scene["nodes"][2]["extras"]["nwdInstance"], 0);
+    assert_eq!(scene["nodes"][4]["extras"]["nwdInstance"], count - 1);
+    assert_eq!(scene["nodes"][2]["mesh"], 0);
+    assert_eq!(scene["nodes"][4]["mesh"], 1);
+    assert_eq!(scene["meshes"][0]["extras"]["nwdGeometry"], 1);
+    assert_eq!(scene["meshes"][1]["extras"]["nwdGeometry"], 0);
+    let material = scene["meshes"][0]["primitives"][0]["material"]
+        .as_u64()
+        .unwrap() as usize;
+    assert_eq!(
+        scene["materials"][material]["pbrMetallicRoughness"]["baseColorTexture"]["index"],
+        0
+    );
+    assert_eq!(scene["nodes"][2]["matrix"][12], 2.0);
+    Ok(())
 }
 
 #[test]
@@ -316,7 +499,7 @@ fn cache_models_export_all_placed_triangles() -> Result<()> {
 fn full_extract_with_shared_geometry_and_texture() -> Result<()> {
     let scratch = Scratch::new();
     let input = scratch.0.join("synthetic.nwd");
-    fs::write(&input, container())?;
+    fs::write(&input, container(&fragments(100), 1))?;
     let d = Document::open(&input)?;
     assert_eq!(d.read_resource(4)?, PNG);
     assert_eq!(d.external_references()?.unwrap().read_path("old"), "second");
@@ -364,9 +547,23 @@ fn full_extract_with_shared_geometry_and_texture() -> Result<()> {
     let len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
     let doc: Value = serde_json::from_slice(&glb[20..20 + len])?;
     assert_eq!(doc["nodes"][2]["mesh"], doc["nodes"][3]["mesh"]);
-    let mat = doc["meshes"][0]["primitives"][0]["material"]
-        .as_u64()
-        .unwrap() as usize;
+    let primitive = &doc["meshes"][0]["primitives"][0];
+    let color_id = primitive["attributes"]["COLOR_0"].as_u64().unwrap() as usize;
+    let color = &doc["accessors"][color_id];
+    assert_eq!(color["componentType"], 5121);
+    assert_eq!(color["normalized"], true);
+    assert_eq!(color["type"], "VEC4");
+    assert_eq!(color["count"], 4);
+    let view = &doc["bufferViews"][color["bufferView"].as_u64().unwrap() as usize];
+    assert_eq!(color["byteOffset"], 32); // position, normal, UV precede RGBA
+    assert_eq!(view["byteStride"], 36);
+    assert_eq!(view["byteLength"], 4 * 36);
+    let start = 28 + len + view["byteOffset"].as_u64().unwrap() as usize + 32;
+    for (i, rgba) in VERTEX_COLORS.iter().enumerate() {
+        let at = start + i * 36;
+        assert_eq!(&glb[at..at + 4], rgba);
+    }
+    let mat = primitive["material"].as_u64().unwrap() as usize;
     assert_eq!(
         doc["materials"][mat]["pbrMetallicRoughness"]["baseColorTexture"]["index"],
         0
